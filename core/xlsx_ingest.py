@@ -228,19 +228,23 @@ def _find_mismatchtype_column(columns: list[str]) -> str | None:
     return _find_column_ci(columns, MISMATCHTYPE_COLUMN)
 
 
-def _positiontype_category(row, positiontype_col: str | None) -> str:
+def _positiontype_category_value(value) -> str:
     """BUY/SELL positiontype -> "BUY/SELL"; anything else (including
-    missing/unrecognized) -> "Other". This is the categorization rule for
-    structural (new_post/missing_position_post) issues -- see
-    STRUCTURAL_MISMATCHTYPES above."""
-    if not positiontype_col:
-        return CATEGORY_OTHER
-    value = row[positiontype_col]
+    missing/unrecognized, e.g. a credit export with no positiontype column at
+    all) -> "Other". This is the categorization rule for structural
+    (new_post/missing_position_post) issues -- see STRUCTURAL_MISMATCHTYPES."""
     if value is None or (isinstance(value, float) and math.isnan(value)):
         return CATEGORY_OTHER
     if str(value).strip().lower() in BUY_SELL_POSITIONTYPES:
         return CATEGORY_BUY_SELL
     return CATEGORY_OTHER
+
+
+def _positiontype_category(row, positiontype_col: str | None) -> str:
+    """Row-level wrapper around _positiontype_category_value()."""
+    if not positiontype_col:
+        return CATEGORY_OTHER
+    return _positiontype_category_value(row[positiontype_col])
 
 
 def _primary_column(triggered_columns: list[str]) -> str:
@@ -295,13 +299,14 @@ def find_mismatch_columns(tables: list[dict]) -> list[str]:
 def compute_triage(tables: list[dict]) -> tuple[dict[str, dict], dict[str, dict]]:
     """Returns (triage, grouped).
 
-    triage: per mismatch-flag column, the matching pre/post pair (if found),
-    FALSE (no issue) rows, and an unclassified count. "true_rows" is every
-    row that tripped this column, for a raw per-column count -- but every
-    row that tripped ANY column is pooled/deduped across columns (see
-    "grouped" below), since the same physical row commonly trips several
-    "*_mismatch" columns at once for one underlying reason. Use "grouped",
-    not a per-column split, for the actual issue breakdown.
+    triage: per mismatch-flag column, the matching pre/post pair (if found)
+    and how many rows came out TRUE / FALSE / unreadable. These are counts,
+    not row lists: every row that tripped ANY column is pooled/deduped across
+    columns (see "grouped" below), since the same physical row commonly trips
+    several "*_mismatch" columns at once for one underlying reason, so a
+    per-column row list would be both redundant and, on a 20k-row export,
+    hundreds of thousands of duplicated dicts. Use "grouped" for the actual
+    issue breakdown.
 
     grouped: {mismatchtype: {group_key: [rows]}}, one entry per distinct
     issue, each row appearing exactly once even if it tripped multiple
@@ -324,7 +329,7 @@ def compute_triage(tables: list[dict]) -> tuple[dict[str, dict], dict[str, dict]
     """
     mismatch_cols = find_mismatch_columns(tables)
     result: dict[str, dict] = {
-        col: {"pre_col": None, "post_col": None, "true_rows": [], "false_rows": [], "unclassified": 0}
+        col: {"pre_col": None, "post_col": None, "true_count": 0, "false_count": 0, "unclassified": 0}
         for col in mismatch_cols
     }
     pooled: dict[tuple, dict] = {}
@@ -336,59 +341,67 @@ def compute_triage(tables: list[dict]) -> tuple[dict[str, dict], dict[str, dict]
         columns = [str(c) for c in df.columns]
         mismatchtype_col = _find_mismatchtype_column(columns)
         positiontype_col = _find_column_ci(columns, POSITIONTYPE_COLUMN)
+        present_cols = [c for c in mismatch_cols if c in df.columns]
 
-        for col in mismatch_cols:
-            if col not in df.columns:
-                continue
+        # Resolve each column's verdicts and pre/post differences a column at a
+        # time, rather than re-reading every row once per column. On a 20k-row
+        # credit export with 21 flag columns that is 21 passes instead of
+        # 420,000 row lookups, and the differences come out of a vectorized
+        # subtraction rather than a per-row float() pair.
+        verdicts: dict[str, list] = {}
+        diffs: dict[str, list] = {}
+        for col in present_cols:
+            verdicts[col] = df[col].map(_is_true).tolist()
+
             base = col[: -len(MISMATCH_SUFFIX)]
             pre_col, post_col = _find_pre_post_pair(columns, base)
             if pre_col and result[col]["pre_col"] is None:
                 result[col]["pre_col"] = pre_col
                 result[col]["post_col"] = post_col
+            if pre_col and post_col:
+                delta = pd.to_numeric(df[post_col], errors="coerce") - pd.to_numeric(df[pre_col], errors="coerce")
+                diffs[col] = [None if pd.isna(d) else float(d) for d in delta]
+            else:
+                diffs[col] = [None] * len(df)
 
-            for idx, row in df.iterrows():
-                verdict = _is_true(row[col])
-                mismatchtype = _normalize_mismatchtype(
-                    row[mismatchtype_col] if mismatchtype_col else None
-                )
+            counts = {True: 0, False: 0}
+            for v in verdicts[col]:
+                if v is True:
+                    counts[True] += 1
+                elif v is False:
+                    counts[False] += 1
+            result[col]["true_count"] += counts[True]
+            result[col]["false_count"] += counts[False]
+            result[col]["unclassified"] += len(df) - counts[True] - counts[False]
 
-                difference = None
-                if pre_col and post_col:
-                    try:
-                        difference = float(row[post_col]) - float(row[pre_col])
-                    except (TypeError, ValueError):
-                        difference = None
+        # Only rows that tripped something need a record built at all.
+        flagged_positions = [
+            i for i in range(len(df))
+            if any(verdicts[c][i] is True for c in present_cols)
+        ]
+        if not flagged_positions:
+            continue
 
-                if verdict is True:
-                    row_key = (source_file, sheet_name, idx)
-                    if row_key in pooled:
-                        record = pooled[row_key]
-                        record["_triggered_columns"].append(col)
-                        record["_differences"][col] = difference
-                    else:
-                        record = row.to_dict()
-                        record["_source_file"] = source_file
-                        record["_sheet_name"] = sheet_name
-                        record["_process_type"] = process_type
-                        record["_credit_subtype"] = credit_subtype
-                        record["_mismatchtype"] = mismatchtype
-                        record["_positiontype_category"] = _positiontype_category(row, positiontype_col)
-                        record["_triggered_columns"] = [col]
-                        record["_differences"] = {col: difference}
-                        pooled[row_key] = record
-                    result[col]["true_rows"].append(pooled[row_key])
-                    continue
+        index_values = df.index.tolist()
+        mismatchtypes = (
+            df[mismatchtype_col].tolist() if mismatchtype_col else [None] * len(df)
+        )
+        positiontypes = (
+            df[positiontype_col].tolist() if positiontype_col else [None] * len(df)
+        )
+        flagged_records = df.iloc[flagged_positions].to_dict("records")
 
-                record = row.to_dict()
-                record["_source_file"] = source_file
-                record["_sheet_name"] = sheet_name
-                record["_process_type"] = process_type
-                record["_mismatchtype"] = mismatchtype
-                record["_difference"] = difference
-                if verdict is False:
-                    result[col]["false_rows"].append(record)
-                else:
-                    result[col]["unclassified"] += 1
+        for record, pos in zip(flagged_records, flagged_positions):
+            triggered = [c for c in present_cols if verdicts[c][pos] is True]
+            record["_source_file"] = source_file
+            record["_sheet_name"] = sheet_name
+            record["_process_type"] = process_type
+            record["_credit_subtype"] = credit_subtype
+            record["_mismatchtype"] = _normalize_mismatchtype(mismatchtypes[pos])
+            record["_positiontype_category"] = _positiontype_category_value(positiontypes[pos])
+            record["_triggered_columns"] = triggered
+            record["_differences"] = {c: diffs[c][pos] for c in triggered}
+            pooled[(source_file, sheet_name, index_values[pos])] = record
 
     grouped: dict[str, dict[str, list[dict]]] = {}
     for record in pooled.values():
@@ -542,8 +555,8 @@ def build_data_digest(
                         "pre_column": data.get("pre_col"),
                         "post_column": data.get("post_col"),
                         "count": len(rows),
-                        "column_true_total": len(data.get("true_rows", [])),
-                        "column_false_total": len(data.get("false_rows", [])),
+                        "column_true_total": data.get("true_count", 0),
+                        "column_false_total": data.get("false_count", 0),
                         "process_types": process_types,
                         "difference_shape": _diff_shape(rows, column=group_key),
                         "sample_rows": samples,

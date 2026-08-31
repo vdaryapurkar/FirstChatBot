@@ -38,6 +38,13 @@ MISMATCHTYPE_LABELS = {
     "new_post": "New position (post only)",
     "missing_position_post": "Missing position (post)",
 }
+# Styling every data cell of a detail sheet costs roughly nine times what
+# writing the bare value does, and a 20k-row export runs to ~1.4M cells. Above
+# this many rows in one sheet the per-cell font/border/fill is dropped: the
+# styled header and the labelled group divider rows still carry the structure,
+# and the sheet builds in seconds instead of minutes.
+STYLED_ROW_LIMIT = 2000
+
 TITLE_FONT = Font(name=FONT_NAME, size=14, bold=True)
 SUBTITLE_FONT = Font(name=FONT_NAME, size=11, italic=True, color="595959")
 BODY_FONT = Font(name=FONT_NAME, size=10)
@@ -87,7 +94,7 @@ def build_report(triage: dict[str, dict], grouped: dict[str, dict], analysis: di
     # expprice_mismatch on a run where those never differ) -- no issue to
     # report, so it's left out of the "clean" count message below rather than
     # padding the workbook with tabs that only ever show "No issue".
-    clean_column_count = sum(1 for issue in triage.values() if not issue["true_rows"])
+    clean_column_count = sum(1 for issue in triage.values() if not issue["true_count"])
 
     _build_summary_sheet(wb, grouped, analysis, sources, process_types_by_file or {}, clean_column_count)
     _build_root_cause_sheet(wb, analysis, grouped)
@@ -296,6 +303,12 @@ def _build_mismatchtype_sheet(wb, mismatchtype: str, groups: dict[str, list]):
     _style_header_row(ws, header_row, len(headers))
 
     fill = MISMATCHTYPE_FILLS.get(mismatchtype, DEFAULT_MISMATCHTYPE_FILL)
+    styled = len(all_rows) <= STYLED_ROW_LIMIT
+    if not styled:
+        ws["A3"] = (f"{len(all_rows):,} rows -- per-row shading omitted at this size; "
+                    "rows are still grouped under the headings below.")
+        ws["A3"].font = SUBTITLE_FONT
+
     r = header_row + 1
     for group_key in _ordered_group_keys(mismatchtype, groups):
         rows = groups[group_key]
@@ -323,9 +336,10 @@ def _build_mismatchtype_sheet(wb, mismatchtype: str, groups: dict[str, list]):
             values += [diffs.get(c) for c in diff_cols]
             for j, v in enumerate(values, start=1):
                 c = ws.cell(row=r, column=j, value=v)
-                c.font = BODY_FONT
-                c.border = BORDER
-                c.fill = fill
+                if styled:
+                    c.font = BODY_FONT
+                    c.border = BORDER
+                    c.fill = fill
             r += 1
 
     _autosize(ws, [16, 14, 14, 30] + [14] * len(id_cols) + [14] * len(diff_cols))
