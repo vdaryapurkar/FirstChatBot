@@ -239,10 +239,17 @@ document.getElementById("createSessionBtn").addEventListener("click", async () =
 
 // -------------------------------------------------------------- uploading --
 
+// Kept in step with ALLOWED_EXT in app.py. A .zip is a container: the server
+// unpacks it and keeps the "unexplained_*.xlsx" files inside, at any depth.
+const ACCEPTED_UPLOAD_EXTENSIONS = [".xlsx", ".zip"];
+
 async function uploadFiles(fileList) {
-  const files = Array.from(fileList).filter(f => f.name.toLowerCase().endsWith(".xlsx"));
+  const files = Array.from(fileList).filter(f =>
+    ACCEPTED_UPLOAD_EXTENSIONS.some(ext => f.name.toLowerCase().endsWith(ext))
+  );
   if (!files.length) {
-    document.getElementById("uploadStatus").textContent = "No .xlsx files found in selection.";
+    document.getElementById("uploadStatus").textContent =
+      "No .xlsx or .zip files found in selection.";
     return;
   }
   const formData = new FormData();
