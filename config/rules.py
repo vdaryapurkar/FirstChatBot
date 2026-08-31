@@ -25,12 +25,65 @@ AVAILABLE_MODELS = [
     {"id": "claude-fable-5", "label": "Fable 5 (highest capability, highest cost)"},
 ]
 
-# Hard cap on how many data rows (per uploaded sheet) get sent to Claude in
-# the prompt, to keep requests within a reasonable token budget. The full
-# deterministic comparison/triage math is always computed in Python over the
-# COMPLETE dataset regardless of this cap -- this only limits how many raw
-# example rows Claude sees for its narrative/root-cause reasoning.
-MAX_SAMPLE_ROWS_PER_SHEET = 200
+# Hard cap on how many example rows per issue get sent to the model, to keep
+# requests within its context window. The full deterministic comparison/triage
+# math is always computed in Python over the COMPLETE dataset regardless of
+# this cap -- this only limits how many raw example rows the model sees for
+# its narrative/root-cause reasoning. Sample rows are also trimmed to the
+# columns each issue actually involves (see xlsx_ingest._slim_row), which
+# matters most on wide exports: a credit file carries ~70 columns per row, and
+# sending all of them for every sample row is what blew past the context
+# window before.
+MAX_SAMPLE_ROWS_PER_SHEET = 25
+
+# Hard ceiling on the serialized size of the data digest, in characters
+# (roughly 4 chars per token). If the digest comes out larger, sample rows are
+# progressively dropped until it fits -- see xlsx_ingest.build_data_digest.
+# Sized to leave comfortable room inside a 200k-token context for the system
+# prompt, prior conversation, and the model's own response.
+MAX_DIGEST_CHARS = 240_000
+
+# Every analysis stores the digest it sent as a message, so the session's own
+# history would otherwise replay several full digests on later runs in the
+# same session. Historical messages are truncated to this many characters when
+# rebuilding the prompt -- the stored copy is left intact for the audit trail
+# shown in the UI. See core/llm_schema.history_to_messages.
+MAX_HISTORY_CHARS_PER_MESSAGE = 4_000
+
+# When one row trips several "*_mismatch" columns at once for a single
+# underlying reason, the issue is reported under the first column in this list
+# that's involved -- the "driving" column actually worth investigating -- and
+# the rest are recorded as "also triggered". Order it most-upstream-first: a
+# column that causes others belongs above the ones it moves. Anything not
+# listed falls back to alphabetical order, so a new column is never dropped,
+# it just isn't preferred as a driver until you add it here.
+#
+# The two blocks below reflect the two file shapes seen so far. Reorder freely
+# -- this is domain judgement, not logic, and nothing else needs to change.
+MISMATCH_PRIMARY_COLUMN_PRIORITY = [
+    # --- position/settlement/valuation exports ---
+    "qty_mismatch",              # quantity moves anything derived from quantity
+    "rowcountsum_mismatch",      # a source-side row split/merge moves every aggregate
+
+    # --- credit exports ---
+    # Exposure is the measure these files exist to reconcile; available credit
+    # (limit - exposure), PFE, CVaR and the quantity columns are all downstream
+    # of it, so a row that moves exposure is reported under exposure.
+    "exposure_mismatch",
+    "openexposure_mismatch",
+    "reverseexposure_mismatch",
+    # AR/AP detail: the source-level balances that roll up into exposure.
+    "currentar_mismatch", "currentap_mismatch",
+    "deliveredar_mismatch", "deliveredap_mismatch",
+    "openar_mismatch", "openap_mismatch",
+    "forwardar_mismatch", "forwardap_mismatch",
+    "reversecurrentar_mismatch", "reversecurrentap_mismatch",
+    # Quantity limits, then the purely derived headroom/risk measures last.
+    "quantityused_mismatch", "reversequantityused_mismatch", "quantitylimit_mismatch",
+    "quantityavailable_mismatch",
+    "availablecredit_mismatch", "reverseavailablecredit_mismatch",
+    "pfe_mismatch", "cvar_mismatch",
+]
 
 ANALYSIS_SYSTEM_PROMPT = """\
 You are a reconciliation/triage analyst assistant. You are given tabular

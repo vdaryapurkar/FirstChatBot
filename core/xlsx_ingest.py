@@ -9,11 +9,17 @@ data -- see core/claude_client.py.
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+
+from config.rules import (
+    MAX_DIGEST_CHARS,
+    MISMATCH_PRIMARY_COLUMN_PRIORITY as _PRIMARY_COLUMN_PRIORITY,
+)
 
 MISMATCH_SUFFIX = "_mismatch"
 MISMATCHTYPE_COLUMN = "mismatchtype"
@@ -48,17 +54,19 @@ CATEGORY_OTHER = "Other"
 
 # "mismatch" (and any other/unrecognized mismatchtype) rows are ALSO pooled
 # across columns the same way -- a single row's quantity difference cascades
-# into any column derived from quantity (e.g. pricequantitysum), and a row's
-# row-count change (source-side split/merge of detail rows) cascades into
-# any column that aggregates across rows (e.g. debit/credit/grossvalue), even
-# when the row's own quantity didn't change. When several "*_mismatch"
-# columns are True together for the same physical row, that's one issue, not
-# one per column -- report it under whichever of these two "driving" columns
-# is present, since that's the one actually worth investigating; the rest
-# are listed as "also triggered" for traceability. Falls back to the
-# alphabetically-first triggered column when neither driver is present, so a
-# genuinely standalone column mismatch still gets its own issue as before.
-MISMATCH_PRIMARY_COLUMN_PRIORITY = ["qty_mismatch", "rowcountsum_mismatch"]
+# into any column derived from quantity (e.g. pricequantitysum), a row-count
+# change (source-side split/merge of detail rows) cascades into any column
+# that aggregates across rows (e.g. debit/credit/grossvalue), and on a credit
+# export an exposure difference cascades into available credit, PFE and CVaR.
+# When several "*_mismatch" columns are True together for the same physical
+# row, that's one issue, not one per column -- report it under the
+# most-upstream "driving" column involved, since that's the one actually
+# worth investigating; the rest are listed as "also triggered" for
+# traceability. Which columns count as drivers, and in what order, is domain
+# judgement and lives in config/rules.py. Falls back to the
+# alphabetically-first triggered column when no listed driver is present, so
+# a genuinely standalone column mismatch still gets its own issue as before.
+MISMATCH_PRIMARY_COLUMN_PRIORITY = _PRIMARY_COLUMN_PRIORITY
 
 # Process-type classification rules. Every uploaded workbook is the result of
 # one of four reconciliation processes, identified from its filename and
@@ -377,9 +385,58 @@ def _diff_shape(rows: list[dict], column: str | None = None) -> dict:
     }
 
 
+_INTERNAL_SAMPLE_FIELDS = (
+    "_source_file", "_sheet_name", "_process_type", "_credit_subtype",
+    "_mismatchtype", "_positiontype_category", "_triggered_columns",
+)
+
+
+def _slim_row(row: dict, relevant_columns: list[str]) -> dict:
+    """One sample row trimmed to what the model can actually reason about for
+    THIS issue: its identifying columns, plus the pre/post values and computed
+    difference for only the mismatch columns this issue involves.
+
+    Wide exports are the reason this exists -- a credit drilldown carries ~70
+    columns per row, of which a given issue concerns three or four. Sending
+    every column for every sample row is what pushed an earlier run past the
+    model's context window; the dropped columns are all still in the report,
+    which is built from the full data, not from this digest.
+    """
+    slim = {k: row[k] for k in _INTERNAL_SAMPLE_FIELDS if row.get(k) is not None}
+
+    for key, value in row.items():
+        if key.startswith("_"):
+            continue
+        low = key.lower()
+        if low.endswith(MISMATCH_SUFFIX) or low.startswith("pre_") or low.startswith("post_"):
+            continue
+        if value is None or (isinstance(value, float) and math.isnan(value)) or value == "":
+            continue
+        slim[key] = value
+
+    differences = row.get("_differences", {})
+    for col in relevant_columns:
+        base = (col[: -len(MISMATCH_SUFFIX)] if col.lower().endswith(MISMATCH_SUFFIX) else col).lower()
+        # Prefer the exactly-named pair ("currentap_mismatch" -> pre_currentap /
+        # post_currentap) and only fall back to a substring match when the export
+        # names them differently -- otherwise "currentap" also drags in
+        # "reversecurrentap", which belongs to a different check.
+        exact = [k for k in row if str(k).lower() in (f"pre_{base}", f"post_{base}")]
+        matches = exact or [
+            k for k in row
+            if (str(k).lower().startswith(("pre_", "post_")) and base in str(k).lower())
+        ]
+        for key in matches:
+            slim[key] = row[key]
+        if differences.get(col) is not None:
+            slim[f"_diff_{col}"] = differences[col]
+
+    return slim
+
+
 def build_data_digest(
     tables: list[dict], triage: dict[str, dict], grouped: dict[str, dict],
-    max_sample_rows: int,
+    max_sample_rows: int, max_chars: int = MAX_DIGEST_CHARS,
 ) -> dict:
     """A compact, token-budget-aware summary of the ingested data + the
     already-computed triage stats, meant to be embedded in the Claude
@@ -407,48 +464,70 @@ def build_data_digest(
                "rows": len(t["df"]), "columns": [str(c) for c in t["df"].columns]}
               for t in tables]
 
-    issues = []
-    structural_issues = []
-    for mismatchtype in ordered_mismatchtypes(grouped):
-        groups = grouped[mismatchtype]
-        is_structural = mismatchtype in STRUCTURAL_MISMATCHTYPES
-        for group_key in sorted(groups.keys()):
-            rows = groups[group_key]
-            triggered_columns = sorted({c for r in rows for c in r.get("_triggered_columns", [])})
-            process_types = sorted({r.get("_process_type", "Unknown") for r in rows})
-            if is_structural:
-                structural_issues.append({
-                    "mismatchtype": mismatchtype,
-                    "category": group_key,
-                    "count": len(rows),
-                    "triggered_columns": triggered_columns,
-                    "process_types": process_types,
-                    "sample_rows": rows[:max_sample_rows],
-                })
-            else:
-                data = triage.get(group_key, {})
-                issues.append({
-                    "column": group_key,
-                    "mismatchtype": mismatchtype,
-                    "triggered_columns": triggered_columns,
-                    "pre_column": data.get("pre_col"),
-                    "post_column": data.get("post_col"),
-                    "count": len(rows),
-                    "column_true_total": len(data.get("true_rows", [])),
-                    "column_false_total": len(data.get("false_rows", [])),
-                    "process_types": process_types,
-                    "difference_shape": _diff_shape(rows, column=group_key),
-                    "sample_rows": rows[:max_sample_rows],
-                })
+    def build(sample_cap: int) -> dict:
+        issues = []
+        structural_issues = []
+        for mismatchtype in ordered_mismatchtypes(grouped):
+            groups = grouped[mismatchtype]
+            is_structural = mismatchtype in STRUCTURAL_MISMATCHTYPES
+            for group_key in sorted(groups.keys()):
+                rows = groups[group_key]
+                triggered_columns = sorted({c for r in rows for c in r.get("_triggered_columns", [])})
+                process_types = sorted({r.get("_process_type", "Unknown") for r in rows})
+                samples = [_slim_row(r, triggered_columns) for r in rows[:sample_cap]]
+                if is_structural:
+                    structural_issues.append({
+                        "mismatchtype": mismatchtype,
+                        "category": group_key,
+                        "count": len(rows),
+                        "triggered_columns": triggered_columns,
+                        "process_types": process_types,
+                        "sample_rows": samples,
+                    })
+                else:
+                    data = triage.get(group_key, {})
+                    issues.append({
+                        "column": group_key,
+                        "mismatchtype": mismatchtype,
+                        "triggered_columns": triggered_columns,
+                        "pre_column": data.get("pre_col"),
+                        "post_column": data.get("post_col"),
+                        "count": len(rows),
+                        "column_true_total": len(data.get("true_rows", [])),
+                        "column_false_total": len(data.get("false_rows", [])),
+                        "process_types": process_types,
+                        "difference_shape": _diff_shape(rows, column=group_key),
+                        "sample_rows": samples,
+                    })
 
-    return {
-        "files": files,
-        "process_types_by_file": process_types_by_file,
-        "credit_subtypes_by_file": credit_subtypes_by_file,
-        "sheets": sheets,
-        "issues": issues,
-        "structural_issues": structural_issues,
-    }
+        digest = {
+            "files": files,
+            "process_types_by_file": process_types_by_file,
+            "credit_subtypes_by_file": credit_subtypes_by_file,
+            "sheets": sheets,
+            "issues": issues,
+            "structural_issues": structural_issues,
+        }
+        if sample_cap < max_sample_rows:
+            digest["sample_note"] = (
+                f"Example rows per issue were reduced to {sample_cap} to fit the model's "
+                "context window. Every count, total and difference above is still computed "
+                "over the complete dataset -- only the number of illustrative rows is reduced."
+            )
+        return digest
+
+    # Wide exports (a credit drilldown runs ~70 columns) can still overrun the
+    # context window even with slimmed rows, so shrink the sample until the
+    # serialized digest fits. The stats never shrink -- only the examples.
+    cap = max_sample_rows
+    while True:
+        digest = build(cap)
+        # indent=2 matches how the provider clients actually serialize it, so
+        # the budget is measured against the real prompt size, not a compacter
+        # form that would let an oversized digest through.
+        if len(json.dumps(digest, indent=2, default=str)) <= max_chars or cap <= 1:
+            return digest
+        cap = max(1, cap // 2)
 
 
 def _clean(v):

@@ -382,7 +382,7 @@ def _build_rva_sheet(wb, grouped: dict[str, dict], credit_subtypes_by_file: dict
         if c.get("category") and not c.get("column")
     }
 
-    headers = ["Sub-process", "Source file", "Issue (column(s))", "Mismatch Type", "Category", "Count", "Description"]
+    headers = ["Sub-process", "Source file", "Investigate", "Also triggered", "Mismatch Type", "Category", "Count", "Description"]
     header_row = 4
     for j, h in enumerate(headers, start=1):
         ws.cell(row=header_row, column=j, value=h)
@@ -393,7 +393,7 @@ def _build_rva_sheet(wb, grouped: dict[str, dict], credit_subtypes_by_file: dict
         source_file = file_by_subtype.get(subtype, "")
         issues = by_subtype.get(subtype, {})
         if not issues:
-            row_vals = [subtype, source_file, "-", "-", "-", 0, "No differences observed between pre and post."]
+            row_vals = [subtype, source_file, "-", "-", "-", "-", 0, "No differences observed between pre and post."]
             for j, v in enumerate(row_vals, start=1):
                 c = ws.cell(row=r, column=j, value=v)
                 c.font = BODY_FONT
@@ -412,10 +412,15 @@ def _build_rva_sheet(wb, grouped: dict[str, dict], credit_subtypes_by_file: dict
             else:
                 cat = cat_by_key.get((group_key, mismatchtype), {})
                 category_display = "-"
+            # Split the driving column out from the ones it dragged along --
+            # on a credit file a single issue can trip ten columns at once, and
+            # the union alone doesn't tell an analyst where to start.
+            others = [c for c in triggered_columns if c != group_key]
             row_vals = [
                 subtype,
                 source_file,
-                ", ".join(triggered_columns),
+                group_key if not is_structural else "-",
+                ", ".join(others) if others else "-",
                 MISMATCHTYPE_LABELS.get(mismatchtype, mismatchtype),
                 category_display,
                 len(rows),
@@ -428,5 +433,5 @@ def _build_rva_sheet(wb, grouped: dict[str, dict], credit_subtypes_by_file: dict
                 c.alignment = WRAP
             r += 1
 
-    _autosize(ws, [22, 34, 26, 20, 12, 10, 50])
+    _autosize(ws, [22, 30, 26, 34, 20, 12, 10, 50])
     ws.row_dimensions[1].height = 22

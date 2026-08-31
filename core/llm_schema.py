@@ -11,6 +11,8 @@ mismatchtype / process_type vocabulary in it -- lives here once.
 
 from __future__ import annotations
 
+from config.rules import MAX_HISTORY_CHARS_PER_MESSAGE
+
 TOOL_NAME = "submit_triage_analysis"
 TOOL_DESCRIPTION = "Submit the completed triage analysis for the uploaded reconciliation data."
 
@@ -164,9 +166,24 @@ ANALYSIS_PARAMETERS = {
 
 
 def history_to_messages(history: list[dict]) -> list[dict]:
+    """Prior turns of this session, trimmed for replay.
+
+    Each analysis stores the full data digest it sent as its user message, so
+    a session's third run would otherwise carry two complete digests in the
+    prompt on top of its own -- enough to overrun the context window on wide
+    exports. Historical messages are truncated here; the stored copies are
+    left intact for the audit trail the UI shows.
+    """
     messages = []
     for m in history:
         if m["role"] not in ("user", "assistant"):
             continue
-        messages.append({"role": m["role"], "content": m["content"]})
+        content = m["content"]
+        if len(content) > MAX_HISTORY_CHARS_PER_MESSAGE:
+            content = (
+                content[:MAX_HISTORY_CHARS_PER_MESSAGE]
+                + f"\n\n[... truncated for context; {len(content):,} characters in full. "
+                  "This is prior-run context only -- the current run's data is below in full.]"
+            )
+        messages.append({"role": m["role"], "content": content})
     return messages
