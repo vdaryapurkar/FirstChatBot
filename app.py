@@ -44,7 +44,7 @@ AVAILABLE_MODEL_IDS = {m["id"] for m in AVAILABLE_MODELS}
 BASE_DIR = Path(__file__).resolve().parent
 UPLOAD_DIR = BASE_DIR / "data" / "uploads"
 REPORT_DIR = BASE_DIR / "data" / "reports"
-ALLOWED_EXT = {".xlsx"}
+ALLOWED_EXT = {".xlsx", ".zip"}
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", os.urandom(32))
@@ -183,30 +183,56 @@ def upload_files(session_id):
     session_upload_dir.mkdir(parents=True, exist_ok=True)
 
     saved, skipped = [], []
-    for f in files:
-        original_name = f.filename or "unnamed"
-        ext = Path(original_name).suffix.lower()
-        if ext not in ALLOWED_EXT:
-            skipped.append(original_name)
-            continue
-        stored_name = f"{uuid.uuid4().hex[:8]}_{Path(original_name).name}"
-        stored_path = session_upload_dir / stored_name
-        f.save(stored_path)
 
+    def register(display_name: str, stored_path: Path):
+        """Read a landed .xlsx and record it against the session, or report why not."""
         try:
             sheets = xlsx_ingest.read_workbook(stored_path)
             sheet_count = len(sheets)
             row_count = sum(len(df) for df in sheets.values())
         except Exception as e:  # noqa: BLE001
             stored_path.unlink(missing_ok=True)
-            skipped.append(f"{original_name} (could not be read as .xlsx: {e})")
-            continue
+            skipped.append(f"{display_name} (could not be read as .xlsx: {e})")
+            return
 
-        upload_id = db.add_upload(session_id, original_name, str(stored_path), sheet_count, row_count)
+        upload_id = db.add_upload(session_id, display_name, str(stored_path), sheet_count, row_count)
         saved.append({
-            "id": upload_id, "original_name": original_name,
+            "id": upload_id, "original_name": display_name,
             "sheet_count": sheet_count, "row_count": row_count,
         })
+
+    for f in files:
+        original_name = f.filename or "unnamed"
+        ext = Path(original_name).suffix.lower()
+        if ext not in ALLOWED_EXT:
+            skipped.append(original_name)
+            continue
+
+        stored_name = f"{uuid.uuid4().hex[:8]}_{Path(original_name).name}"
+        stored_path = session_upload_dir / stored_name
+        f.save(stored_path)
+
+        # A .zip is a container, not input: unpack it, take the
+        # "unexplained_*.xlsx" files at any depth, and drop the archive itself.
+        if ext == ".zip":
+            try:
+                members = xlsx_ingest.extract_unexplained_from_zip(stored_path, session_upload_dir)
+            except Exception as e:  # noqa: BLE001
+                skipped.append(f"{original_name} (could not be read as a .zip: {e})")
+                continue
+            finally:
+                stored_path.unlink(missing_ok=True)
+
+            if not members:
+                skipped.append(
+                    f"{original_name} (no '{xlsx_ingest.UNEXPLAINED_PREFIX}*.xlsx' files found in the archive)"
+                )
+                continue
+            for member_name, member_path in members:
+                register(member_name, Path(member_path))
+            continue
+
+        register(original_name, stored_path)
 
     return jsonify({"saved": saved, "skipped": skipped})
 

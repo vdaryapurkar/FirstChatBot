@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -128,6 +130,53 @@ def detect_process_type(filename: str, columns: list[str]) -> str:
     if "credit" in name:
         return "Credit"
     return "Unknown"
+
+
+UNEXPLAINED_PREFIX = "unexplained_"
+
+
+def extract_unexplained_from_zip(zip_path: str | Path, dest_dir: str | Path) -> list[tuple[str, str]]:
+    """Unpack a .zip upload and return [(display_name, extracted_path)] for
+    every "unexplained_*.xlsx" inside it, at any folder depth.
+
+    Reconciliation runs arrive as an archive of per-process folders (e.g.
+    creditexposure/, creditforwardmodel/) holding the run's own output
+    alongside logs, configs and prior reports. Only the "unexplained_*"
+    workbooks are triage input, so everything else in the archive is ignored
+    rather than rejected -- a folder with ten files and one unexplained_ file
+    is a normal, valid upload.
+
+    display_name keeps the path inside the archive, so the report can show
+    which folder a file came from. Entries are written to flat, generated
+    filenames under dest_dir, so a malicious archive cannot write outside it
+    via "../" path entries.
+    """
+    import zipfile
+
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    extracted: list[tuple[str, str]] = []
+
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            member = info.filename.replace("\\", "/")
+            name = member.rsplit("/", 1)[-1]
+            # macOS archives carry a __MACOSX/._name shadow copy of every file
+            if member.startswith("__MACOSX/") or name.startswith("._"):
+                continue
+            if not name.lower().startswith(UNEXPLAINED_PREFIX):
+                continue
+            if Path(name).suffix.lower() != ".xlsx":
+                continue
+
+            target = dest_dir / f"{uuid.uuid4().hex[:8]}_{name}"
+            with zf.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+            extracted.append((member, str(target)))
+
+    return extracted
 
 
 def read_workbook(path: str | Path) -> dict[str, pd.DataFrame]:

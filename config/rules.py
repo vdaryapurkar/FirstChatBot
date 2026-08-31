@@ -61,26 +61,40 @@ MAX_HISTORY_CHARS_PER_MESSAGE = 4_000
 # The two blocks below reflect the two file shapes seen so far. Reorder freely
 # -- this is domain judgement, not logic, and nothing else needs to change.
 MISMATCH_PRIMARY_COLUMN_PRIORITY = [
-    # --- position/settlement/valuation exports ---
+    # --- source quantities and row counts ---
+    # Everything else is computed from these, so they win whenever present.
     "qty_mismatch",              # quantity moves anything derived from quantity
     "rowcountsum_mismatch",      # a source-side row split/merge moves every aggregate
 
-    # --- credit exports ---
-    # Exposure is the measure these files exist to reconcile; available credit
-    # (limit - exposure), PFE, CVaR and the quantity columns are all downstream
-    # of it, so a row that moves exposure is reported under exposure.
-    "exposure_mismatch",
-    "openexposure_mismatch",
-    "reverseexposure_mismatch",
-    # AR/AP detail: the source-level balances that roll up into exposure.
+    # --- position values, in the order they are computed from quantity ---
+    "priceqty_mismatch", "pricequantitysum_mismatch",
+    "value_mismatch",
+    "marketvalue_mismatch",
+
+    # --- counterparty AR/AP balances ---
+    # These sit ABOVE exposure because the data shows they cause it: on the
+    # credit forward-analysis sample, each row's AR/AP difference matches its
+    # exposure difference to the cent (e.g. currentar -17.2249 against exposure
+    # -17.2248), so the balance moved and exposure followed, not the reverse.
     "currentar_mismatch", "currentap_mismatch",
     "deliveredar_mismatch", "deliveredap_mismatch",
     "openar_mismatch", "openap_mismatch",
     "forwardar_mismatch", "forwardap_mismatch",
     "reversecurrentar_mismatch", "reversecurrentap_mismatch",
-    # Quantity limits, then the purely derived headroom/risk measures last.
-    "quantityused_mismatch", "reversequantityused_mismatch", "quantitylimit_mismatch",
-    "quantityavailable_mismatch",
+
+    # --- exposure measures computed from the balances above ---
+    # creditexposure sits above reverseexposure: the reverse leg is the same
+    # number mirrored, so reporting a break under it would name the shadow
+    # rather than the exposure that actually moved.
+    "creditexposure_mismatch",
+    "exposure_mismatch",
+    "openexposure_mismatch",
+    "reverseexposure_mismatch",
+
+    # --- limits, headroom, collateral and risk: derived or static, so last ---
+    "exposurelimit_mismatch", "collateral_mismatch",
+    "quantityused_mismatch", "reversequantityused_mismatch",
+    "quantitylimit_mismatch", "quantityavailable_mismatch",
     "availablecredit_mismatch", "reverseavailablecredit_mismatch",
     "pfe_mismatch", "cvar_mismatch",
 ]
